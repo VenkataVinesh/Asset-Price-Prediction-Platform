@@ -1,7 +1,9 @@
 import numpy as np
 import pandas as pd
+import pytest
 from fastapi.testclient import TestClient
 
+import evaluate
 from data import simulated_prices
 from models import arima_model
 from models.lstm_model import LSTMForecaster, features
@@ -47,6 +49,27 @@ def test_arima_order_selected_by_aic_and_one_step_is_causal():
     tampered[215:] *= 10  # changing the future must not change these predictions
     p2 = arima_model.one_step_predictions(tampered, 200, idx, order)
     np.testing.assert_allclose(p1, p2)
+
+
+@pytest.mark.parametrize("origin", [399, 449])  # last training day, and mid test period
+def test_prices_after_the_origin_do_not_change_the_forecast(monkeypatch, origin):
+    """Runs the whole comparison twice, so fitting, scaling, order selection and prediction are all covered."""
+    df = simulated_prices("AAPL")
+    tampered = df.copy()
+    noise = np.random.default_rng(0).normal(0.0, 0.2, len(df) - origin - 1)
+    tampered.loc[origin + 1 :, "close"] *= np.exp(noise)
+
+    monkeypatch.setattr(evaluate, "simulated_prices", lambda ticker: df)
+    res, before = evaluate.evaluate("AAPL")
+    monkeypatch.setattr(evaluate, "simulated_prices", lambda ticker: tampered)
+    tampered_res, after = evaluate.evaluate("AAPL")
+
+    train_end = len(df) - res["test_points"]
+    n = origin + 2 - train_end  # forecasts made at or before the origin
+    assert tampered_res["arima"]["order"] == res["arima"]["order"]
+    for name in ("naive", "arima", "lstm"):
+        np.testing.assert_allclose(after[name][:n], before[name][:n], rtol=1e-9, err_msg=name)
+        assert not np.allclose(after[name][n:], before[name][n:]), name  # later forecasts do see the change
 
 
 def test_api_labels_simulated_data_and_rejects_bad_input():
