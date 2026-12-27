@@ -59,3 +59,46 @@ def test_api_labels_simulated_data_and_rejects_bad_input():
     assert len(body["forecast"]) == 3 and len(body["history"]) == 60
     assert c.get("/api/forecast", params={"ticker": "NOPE"}).status_code == 404
     assert c.get("/api/forecast", params={"model": "magic"}).status_code == 422
+
+
+def test_relative_mae_uses_same_target_dates(monkeypatch):
+    from evaluate import evaluate
+
+    prices = simulated_prices("AAPL")
+    dates = prices["date"].to_numpy()
+    close = prices["close"].to_numpy()
+    expected = dates[400:]
+
+    def predict(values, idx, offset):
+        np.testing.assert_array_equal(dates[idx], expected)
+        return values[idx - 1] + offset
+
+    monkeypatch.setattr(arima_model, "select_order", lambda train: (0, 1, 0))
+    monkeypatch.setattr(arima_model, "one_step_predictions",
+                        lambda values, end, idx, order: predict(values, idx, 1))
+    monkeypatch.setattr(LSTMForecaster, "fit", lambda self, values, end: self)
+    monkeypatch.setattr(LSTMForecaster, "one_step_predictions",
+                        lambda self, values, idx: predict(values, idx, -2))
+
+    scores, series = evaluate("AAPL", seed=1)
+    np.testing.assert_array_equal(series["dates"], expected)
+    np.testing.assert_array_equal(series["actual"], close[400:])
+    np.testing.assert_array_equal(series["naive"], close[399:-1])
+    assert scores["naive"]["relative_mae"] == 1.0
+    moves = np.diff(close[399:])
+    for model, offset in (("arima", 1), ("lstm", -2)):
+        expected_ratio = np.mean(np.abs(moves - offset)) / np.mean(np.abs(moves))
+        np.testing.assert_allclose(scores[model]["relative_mae"], expected_ratio)
+
+
+def test_summary_uses_population_spread_of_seed_ratios():
+    from evaluate import MODELS, summarize
+
+    runs = {
+        seed: {model: {"relative_mae": 1.0 if model == "naive" else ratio}
+               for model in MODELS}
+        for seed, ratio in ((1, 0.5), (2, 1.5))
+    }
+    summary = summarize(runs)
+    assert summary["naive"] == {"mean": 1.0, "std": 0.0}
+    assert summary["arima"] == summary["lstm"] == {"mean": 1.0, "std": 0.5}
