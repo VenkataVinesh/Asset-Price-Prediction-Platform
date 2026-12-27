@@ -2,8 +2,7 @@
 
 A stacked LSTM and an AIC-selected ARIMA, served by FastAPI behind a React dashboard. Both are
 evaluated walk-forward against a naive "tomorrow = today" baseline. The prices are **simulated**
-(geometric Brownian motion). On that random walk neither model beats naive, and the dashboard
-says so.
+(geometric Brownian motion). The comparison uses fixed simulation seeds for each ticker.
 
 [![CI](https://github.com/VenkataVinesh/Asset-Price-Prediction-Platform/actions/workflows/ci.yml/badge.svg)](https://github.com/VenkataVinesh/Asset-Price-Prediction-Platform/actions/workflows/ci.yml)
 ![Python 3.11](https://img.shields.io/badge/python-3.11-3776AB)
@@ -20,7 +19,7 @@ cd Asset-Price-Prediction-Platform
 # Backend (Python 3.10+). CPU is enough.
 cd backend
 pip install -r requirements.txt
-python evaluate.py                 # walk-forward evaluation, writes results.json and docs/evaluation.png (~10 s)
+python evaluate.py                 # walk-forward evaluation, writes results.json and docs/evaluation.png
 uvicorn main:app --port 8000       # API docs at http://localhost:8000/docs
 
 # Frontend, in a second terminal
@@ -43,41 +42,45 @@ graph LR
     API --> UI["React + Recharts dashboard"]
 ```
 
-- **LSTM:** 2 layers × 32 units. Input is a 30-day window of [log return, RSI/100, 14-day
-  volatility]; the target is the next log return.
-  - Chronological split. The scaler is fitted on training rows only and saved with the weights.
-  - The last 15% of training rows are validation: they pick the best epoch and give the residual
-    spread that sets the band (±1.96 σ √h in log space).
-  - Multi-step forecasts are recursive. The model is trained on first request per ticker and cached.
-- **ARIMA:** (p,1,q) with p, q ≤ 2, chosen by AIC, with an analytical 95% interval. If a fit fails,
-  the API returns an error. There is no invented fallback.
+- The **LSTM** uses a rolling window of log returns, scaled RSI and volatility to predict
+  the next log return. The scaler uses training rows only. A chronological validation split
+  selects the epoch and supplies the residual spread for the forecast band.
+  Multi-step forecasts are recursive. The API trains and caches the model on first request per ticker.
+- **ARIMA** uses AIC to select the order and reports an analytical prediction interval.
+  If fitting fails, the API returns an error.
 - **Every response** carries `"simulated": true` and a `data_source` string, and the UI shows a
   SIMULATED DATA badge.
 
 ## Results
 
-`python evaluate.py`: fit on the first 400 of 500 simulated days, then predict each of the last
-100 days using only earlier prices.
+Run `python evaluate.py` from `backend/`. For each ticker and simulation seed, the models
+fit on the first 80% of simulated prices. They predict each remaining close using only earlier
+prices. Naive predicts the previous close.
 
-| Ticker | Naive MAE | ARIMA MAE (order) | LSTM MAE | LSTM directional hit-rate (n = 100, ±9.8pp) |
-|---|---:|---:|---:|---:|
-| AAPL | **1.32** | 1.40 (2,1,0) | 1.35 | 38% |
-| MSFT | **3.92** | **3.92** (0,1,0) | 3.98 | 46% |
-| BTC-USD | **5,784** | **5,784** (0,1,0) | 5,982 | 51% |
+For each run, divide each model's mean absolute error (MAE) by naive's MAE on the same
+test dates. A ratio below 1 beats naive. The table shows the mean ± population standard
+deviation of these ratios across simulation seeds 1, 2, 3, 4 and 5.
 
-![First 40 test days per ticker: actual, naive, ARIMA and LSTM one-step forecasts](docs/evaluation.png)
+| Ticker | Naive | ARIMA | LSTM |
+| --- | ---: | ---: | ---: |
+| AAPL | 1.0000 ± 0.0000 | 1.0167 ± 0.0243 | 1.0142 ± 0.0132 |
+| MSFT | 1.0000 ± 0.0000 | 1.0196 ± 0.0292 | 1.0089 ± 0.0137 |
+| BTC-USD | 1.0000 ± 0.0000 | 0.9988 ± 0.0042 | 1.0161 ± 0.0147 |
 
-Reading it: on a random walk the best forecast *is* the last price. AIC agrees and picks
-ARIMA(0,1,0), which is the naive model, on two of three series. The LSTM lands within a few percent
-of naive and never below it. Its hit-rates sit around 50%. AAPL's 38% is outside the ±9.8pp band
-for one seed, but on data with no signal that is noise in the other direction, not a learned
-anti-signal. This is the expected result, and the harness's job is to show it rather than hide it.
+On average, the LSTM did not beat naive on any ticker. ARIMA did not beat naive on
+AAPL or MSFT. It narrowly beat naive on simulated BTC-USD, where the difference
+was smaller than the spread across seeds.
+
+The dashboard and chart show the original seed for each ticker. In `results.json`,
+`by_seed` contains individual runs and `relative_mae` contains the summary for each ticker.
+
+![Simulated test prices and one-step forecasts for the default seeds](docs/evaluation.png)
 
 ## Limitations
 
 - **No real market data.** `data.load_csv()` accepts a `date,close` file, but no real series has
   been evaluated here. Any claim about real prices would need that run first.
-- A single seed for the LSTM in the evaluation, a 100-day test window, and no hyperparameter search.
+- The spread measures variation across simulated price paths. The LSTM training seed stays fixed.
 - Recursive multi-step LSTM forecasts reuse the model's own outputs, so their bands assume
   independent errors.
 
